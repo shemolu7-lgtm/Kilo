@@ -462,356 +462,341 @@ def order_moves(board: chess.Board, moves: List[chess.Move], tt_move: int,
     return [m for _, m in scored]
 
 # =============================================================================
-# EVALUATION FUNCTION
+# OPTIMIZED EVALUATION FUNCTION
 # =============================================================================
 
-class Evaluator:
-    def __init__(self):
-        self.phase_weights = {
-            PieceType.PAWN: 256,
-            PieceType.KNIGHT: 812,
-            PieceType.BISHOP: 836,
-            PieceType.ROOK: 1276,
-            PieceType.QUEEN: 2520,
-        }
-    
-    def phase(self, board: chess.Board) -> int:
-        """Calculate game phase (0 = endgame, 256 = opening)"""
-        total = 0
-        for piece_type in [PieceType.KNIGHT, PieceType.BISHOP, PieceType.ROOK, PieceType.QUEEN]:
-            total += len(board.pieces(piece_type, chess.WHITE)) * self.phase_weights[piece_type]
-            total += len(board.pieces(piece_type, chess.BLACK)) * self.phase_weights[piece_type]
-        return min(256, total * 256 // (self.phase_weights[PieceType.KNIGHT]*4 + self.phase_weights[PieceType.BISHOP]*4 + self.phase_weights[PieceType.ROOK]*4 + self.phase_weights[PieceType.QUEEN]*2))
-    
-    def tapered_score(self, opening: int, endgame: int, phase: int) -> int:
-        return (opening * phase + endgame * (256 - phase)) // 256
-    
-    def evaluate_pawns(self, board: chess.Board, color: chess.Color) -> Tuple[int, int]:
-        opening = 0
-        endgame = 0
-        pawns = board.pieces(chess.PAWN, color)
-        pst_open = PAWN_PST_OPEN if color == chess.WHITE else PAWN_PST_OPEN_B
-        pst_end = PAWN_PST_END if color == chess.WHITE else PAWN_PST_END_B
-        
-        for sq in pawns:
-            opening += pst_open[sq]
-            endgame += pst_end[sq]
-        
-        # Pawn structure evaluation
-        files = [0] * 8
-        for sq in pawns:
-            files[chess.square_file(sq)] += 1
-        
-        for f in range(8):
-            if files[f] > 1:
-                # Doubled pawns
-                opening -= 20 * (files[f] - 1)
-                endgame -= 30 * (files[f] - 1)
-            if files[f] == 0:
-                # Open file bonus for rooks
-                pass
-        
-        # Isolated pawns
-        for f in range(8):
-            if files[f] > 0:
-                left = files[f-1] if f > 0 else 0
-                right = files[f+1] if f < 7 else 0
-                if left == 0 and right == 0:
-                    opening -= 20
-                    endgame -= 30
-        
-        # Passed pawns
-        for sq in pawns:
-            file = chess.square_file(sq)
-            rank = chess.square_rank(sq)
-            passed = True
-            if color == chess.WHITE:
-                for r in range(rank + 1, 8):
-                    if board.piece_at(chess.square(file, r)) == chess.Piece(chess.PAWN, chess.BLACK):
-                        passed = False
-                        break
-                    if file > 0 and board.piece_at(chess.square(file-1, r)) == chess.Piece(chess.PAWN, chess.BLACK):
-                        passed = False
-                        break
-                    if file < 7 and board.piece_at(chess.square(file+1, r)) == chess.Piece(chess.PAWN, chess.BLACK):
-                        passed = False
-                        break
-            else:
-                for r in range(rank - 1, -1, -1):
-                    if board.piece_at(chess.square(file, r)) == chess.Piece(chess.PAWN, chess.WHITE):
-                        passed = False
-                        break
-                    if file > 0 and board.piece_at(chess.square(file-1, r)) == chess.Piece(chess.PAWN, chess.WHITE):
-                        passed = False
-                        break
-                    if file < 7 and board.piece_at(chess.square(file+1, r)) == chess.Piece(chess.PAWN, chess.WHITE):
-                        passed = False
-                        break
-            if passed:
-                bonus = [0, 10, 20, 40, 80, 150, 300, 0][rank if color == chess.WHITE else 7-rank]
-                opening += bonus
-                endgame += bonus * 2
-        
-        return opening, endgame
-    
-    def evaluate_knights(self, board: chess.Board, color: chess.Color) -> Tuple[int, int]:
-        opening = 0
-        endgame = 0
-        knights = board.pieces(chess.KNIGHT, color)
-        pst_open = KNIGHT_PST_OPEN if color == chess.WHITE else KNIGHT_PST_OPEN_B
-        pst_end = KNIGHT_PST_END if color == chess.WHITE else KNIGHT_PST_END_B
-        
-        for sq in knights:
-            opening += pst_open[sq]
-            endgame += pst_end[sq]
-            
-            # Outpost bonus
-            file = chess.square_file(sq)
-            rank = chess.square_rank(sq)
-            if color == chess.WHITE and rank >= 3:
-                supported = False
-                if file > 0 and board.piece_at(chess.square(file-1, rank-1)) == chess.Piece(chess.PAWN, chess.WHITE):
-                    supported = True
-                if file < 7 and board.piece_at(chess.square(file+1, rank-1)) == chess.Piece(chess.PAWN, chess.WHITE):
-                    supported = True
-                if supported and not (file > 0 and board.pieces(chess.PAWN, chess.BLACK) & chess.BB_SQUARES[chess.square(file-1, rank+1)]) \
-                   and not (file < 7 and board.pieces(chess.PAWN, chess.BLACK) & chess.BB_SQUARES[chess.square(file+1, rank+1)]):
-                    opening += 30
-                    endgame += 50
-            elif color == chess.BLACK and rank <= 4:
-                supported = False
-                if file > 0 and board.piece_at(chess.square(file-1, rank+1)) == chess.Piece(chess.PAWN, chess.BLACK):
-                    supported = True
-                if file < 7 and board.piece_at(chess.square(file+1, rank+1)) == chess.Piece(chess.PAWN, chess.BLACK):
-                    supported = True
-                if supported:
-                    opening += 30
-                    endgame += 50
-        
-        return opening, endgame
-    
-    def evaluate_bishops(self, board: chess.Board, color: chess.Color) -> Tuple[int, int]:
-        opening = 0
-        endgame = 0
-        bishops = board.pieces(chess.BISHOP, color)
-        pst_open = BISHOP_PST_OPEN if color == chess.WHITE else BISHOP_PST_OPEN_B
-        pst_end = BISHOP_PST_END if color == chess.WHITE else BISHOP_PST_END_B
-        
-        for sq in bishops:
-            opening += pst_open[sq]
-            endgame += pst_end[sq]
-        
-        # Bishop pair bonus
-        if len(bishops) >= 2:
-            opening += 50
-            endgame += 50
-        
-        # Bad bishop penalty
-        pawns = board.pieces(chess.PAWN, color)
-        for sq in bishops:
-            file = chess.square_file(sq)
-            same_color_pawns = 0
-            total_pawns = 0
-            for psq in pawns:
-                if chess.square_file(psq) % 2 == file % 2:
-                    same_color_pawns += 1
-                total_pawns += 1
-            if total_pawns > 0 and same_color_pawns * 2 > total_pawns:
-                opening -= 15
-                endgame -= 25
-        
-        return opening, endgame
-    
-    def evaluate_rooks(self, board: chess.Board, color: chess.Color) -> Tuple[int, int]:
-        opening = 0
-        endgame = 0
-        rooks = board.pieces(chess.ROOK, color)
-        pst_open = ROOK_PST_OPEN if color == chess.WHITE else ROOK_PST_OPEN_B
-        pst_end = ROOK_PST_END if color == chess.WHITE else ROOK_PST_END_B
-        
-        pawns = board.pieces(chess.PAWN, color)
-        opp_pawns = board.pieces(chess.PAWN, not color)
-        pawn_files = [0]*8
-        opp_pawn_files = [0]*8
-        for sq in pawns:
-            pawn_files[chess.square_file(sq)] += 1
-        for sq in opp_pawns:
-            opp_pawn_files[chess.square_file(sq)] += 1
-        
-        for sq in rooks:
-            opening += pst_open[sq]
-            endgame += pst_end[sq]
-            
-            file = chess.square_file(sq)
-            # Open file
-            if pawn_files[file] == 0 and opp_pawn_files[file] == 0:
-                opening += 50
-                endgame += 80
-            elif pawn_files[file] == 0:
-                opening += 25
-                endgame += 40
-            
-            # 7th rank
-            rank = chess.square_rank(sq)
-            if color == chess.WHITE and rank == 6:
-                opening += 30
-                endgame += 50
-            elif color == chess.BLACK and rank == 1:
-                opening += 30
-                endgame += 50
-        
-        # Connected rooks
-        if len(rooks) >= 2:
-            opening += 20
-            endgame += 20
-        
-        return opening, endgame
-    
-    def evaluate_queens(self, board: chess.Board, color: chess.Color) -> Tuple[int, int]:
-        opening = 0
-        endgame = 0
-        queens = board.pieces(chess.QUEEN, color)
-        pst_open = QUEEN_PST_OPEN if color == chess.WHITE else QUEEN_PST_OPEN_B
-        pst_end = QUEEN_PST_END if color == chess.WHITE else QUEEN_PST_END_B
-        
-        for sq in queens:
-            opening += pst_open[sq]
-            endgame += pst_end[sq]
-        
-        return opening, endgame
-    
-    def evaluate_king(self, board: chess.Board, color: chess.Color, phase: int) -> Tuple[int, int]:
-        opening = 0
-        endgame = 0
-        king_sq = board.king(color)
-        if king_sq is None:
-            return -MATE_SCORE, -MATE_SCORE
-        
-        pst_open = KING_PST_OPEN if color == chess.WHITE else KING_PST_OPEN_B
-        pst_end = KING_PST_END if color == chess.WHITE else KING_PST_END_B
-        
-        opening += pst_open[king_sq]
-        endgame += pst_end[king_sq]
-        
-        # King safety (opening only)
-        if phase > 128:
-            file = chess.square_file(king_sq)
-            rank = chess.square_rank(king_sq)
-            safety = 0
-            
-            # Pawn shield
-            for df in [-1, 0, 1]:
-                f = file + df
-                if 0 <= f <= 7:
-                    for dr in [1, 2] if color == chess.WHITE else [-1, -2]:
-                        r = rank + dr
-                        if 0 <= r <= 7:
-                            piece = board.piece_at(chess.square(f, r))
-                            if piece and piece.piece_type == chess.PAWN and piece.color == color:
-                                safety += 10
-            
-            # Enemy attacks near king
-            opp_color = not color
-            king_zone = []
-            for df in [-1, 0, 1]:
-                for dr in [-1, 0, 1]:
-                    if df == 0 and dr == 0:
-                        continue
-                    f = file + df
-                    r = rank + dr
-                    if 0 <= f <= 7 and 0 <= r <= 7:
-                        king_zone.append(chess.square(f, r))
-            
-            for sq in king_zone:
-                if board.is_attacked_by(opp_color, sq):
-                    safety -= 15
-            
-            opening += safety
-        
-        return opening, endgame
-    
-    def evaluate_mobility(self, board: chess.Board, color: chess.Color) -> int:
-        """Mobility and space evaluation"""
-        mobility = 0
-        pieces = list(board.pieces(chess.KNIGHT, color)) + \
-                 list(board.pieces(chess.BISHOP, color)) + \
-                 list(board.pieces(chess.ROOK, color)) + \
-                 list(board.pieces(chess.QUEEN, color))
-        
-        for sq in pieces:
-            piece = board.piece_at(sq)
-            if piece:
-                moves = 0
-                for move in board.legal_moves:
-                    if move.from_square == sq:
-                        moves += 1
-                mobility += moves * 2
-        
-        return mobility
-    
-    def evaluate(self, board: chess.Board) -> int:
-        """Main evaluation function - returns score from White's perspective"""
-        if board.is_checkmate():
-            return -MATE_SCORE if board.turn == chess.WHITE else MATE_SCORE
-        if board.is_stalemate() or board.is_insufficient_material() or board.is_seventyfive_moves() or board.is_fivefold_repetition():
-            return 0
-        
-        phase = self.phase(board)
-        
-        # Material + PST
-        score_open = 0
-        score_end = 0
-        
-        # Pawns
-        w_open, w_end = self.evaluate_pawns(board, chess.WHITE)
-        b_open, b_end = self.evaluate_pawns(board, chess.BLACK)
-        score_open += w_open - b_open
-        score_end += w_end - b_end
-        
-        # Knights
-        w_open, w_end = self.evaluate_knights(board, chess.WHITE)
-        b_open, b_end = self.evaluate_knights(board, chess.BLACK)
-        score_open += w_open - b_open
-        score_end += w_end - b_end
-        
-        # Bishops
-        w_open, w_end = self.evaluate_bishops(board, chess.WHITE)
-        b_open, b_end = self.evaluate_bishops(board, chess.BLACK)
-        score_open += w_open - b_open
-        score_end += w_end - b_end
-        
-        # Rooks
-        w_open, w_end = self.evaluate_rooks(board, chess.WHITE)
-        b_open, b_end = self.evaluate_rooks(board, chess.BLACK)
-        score_open += w_open - b_open
-        score_end += w_end - b_end
-        
-        # Queens
-        w_open, w_end = self.evaluate_queens(board, chess.WHITE)
-        b_open, b_end = self.evaluate_queens(board, chess.BLACK)
-        score_open += w_open - b_open
-        score_end += w_end - b_end
-        
-        # Kings
-        w_open, w_end = self.evaluate_king(board, chess.WHITE, phase)
-        b_open, b_end = self.evaluate_king(board, chess.BLACK, phase)
-        score_open += w_open - b_open
-        score_end += w_end - b_end
-        
-        # Mobility
-        score_open += self.evaluate_mobility(board, chess.WHITE) - self.evaluate_mobility(board, chess.BLACK)
-        score_end += self.evaluate_mobility(board, chess.WHITE) - self.evaluate_mobility(board, chess.BLACK)
-        
-        # Tapered evaluation
-        score = self.tapered_score(score_open, score_end, phase)
-        
-        # Tempo
-        if board.turn == chess.BLACK:
-            score = -score
-        
-        return score
+# Piece values
+PIECE_VALUES = {
+    chess.PAWN: 100,
+    chess.KNIGHT: 320,
+    chess.BISHOP: 330,
+    chess.ROOK: 500,
+    chess.QUEEN: 900,
+    chess.KING: 20000,
+}
 
-EVALUATOR = Evaluator()
+# Simplified PST tables (opening/endgame)
+# Using flat lists for speed
+PAWN_PST = [
+     0,   0,   0,   0,   0,   0,   0,   0,
+    98, 134,  61,  95,  68, 126,  34, -11,
+    -6,   7,  26,  31,  65,  56,  25, -20,
+   -14,  13,   6,  21,  23,  12,  17, -23,
+   -27,  -2,  -5,  12,  17,   6,  10, -25,
+   -26,  -4,  -4, -10,   3,   3,  33, -12,
+   -35,  -1, -20, -23, -15,  24,  38, -22,
+     0,   0,   0,   0,   0,   0,   0,   0,
+]
+
+KNIGHT_PST = [
+   -167, -89, -34, -49,  61, -97, -15, -107,
+    -73, -41,  72,  36,  23,  62,   7,  -17,
+    -47,  60,  37,  65,  84, 129,  73,   44,
+     -9,  17,  19,  53,  37,  69,  18,   22,
+    -13,   4,  16,  13,  28,  19,  21,   -8,
+    -23,  -9,  12,  10,  19,  17,  25,  -16,
+    -29, -53, -12,  -3,  -1,  18, -14,  -19,
+   -105, -21, -58, -33, -17, -28, -19,  -23,
+]
+
+BISHOP_PST = [
+    -29,   4, -82, -37, -25, -42,   7,  -8,
+    -26,  16, -18, -13,  30,  59,  18, -47,
+    -16,  37,  43,  40,  35,  50,  37,  -2,
+     -4,   5,  19,  50,  37,  37,   7,  -2,
+     -6,  13,  13,  26,  34,  12,  10,   4,
+      0,  15,  15,  15,  14,  27,  18,  10,
+      4,  15,  16,   0,   7,  21,  33,   1,
+    -33,  -3, -14, -21, -13, -12, -39, -21,
+]
+
+ROOK_PST = [
+     32,  42,  32,  51,  63,   9,  31,  43,
+     27,  32,  58,  62,  80,  67,  26,  44,
+     -5,  19,  26,  36,  17,  45,  61,  16,
+    -24, -11,   7,  26,  24,  35,  -8, -20,
+    -36, -26, -12,  -1,   9,  -7,   6, -23,
+    -45, -25, -16, -17,   3,  14, -18, -27,
+    -49, -35, -25, -19, -15, -16, -29, -35,
+    -51, -49, -36, -30, -25, -33, -36, -39,
+]
+
+QUEEN_PST = [
+    -28,   0,  29,  12,  59,  44,  43,  45,
+    -24, -39,  -5,   1, -16,  57,  28,  54,
+    -13, -17,   7,   8,  29,  56,  47,  57,
+    -27, -27, -16, -16,  -1,  17,  -2,   1,
+     -9, -26,  -9, -10,  -2,  -4,   3,  -3,
+    -14,   2, -11,  -2,  -5,   2,  14,   5,
+    -35,  -8,  11,   2,   8,  15,  -3,   1,
+     -1, -18,  -9,  10, -15, -25, -31, -50,
+]
+
+KING_PST_OPEN = [
+    -65,  23,  16, -15, -56, -34,   2,  13,
+     29,  -1, -20,  -7,  -8,  -4, -38, -29,
+     -9,  24,   2, -16, -20,   6,  22, -22,
+    -17, -20, -12, -27, -30, -25, -14, -36,
+    -49,  -1, -27, -39, -46, -44, -33, -51,
+    -14, -14, -22, -46, -44, -30, -15, -27,
+      1,   7,  -8, -64, -43, -16,   9,   8,
+    -15,  36,  12, -54,   8, -28,  24,  14,
+]
+
+KING_PST_END = [
+    -74, -35, -18, -18, -11,  15,   4, -17,
+    -12,  17,  14,  17,  17,  38,  23,  11,
+     10,  17,  23,  15,  20,  45,  44,  13,
+     -8,   4,  16,  22,  23,  15,   5,   7,
+     -9,  -7,  -6,  -5,  -5,  -5,  -5,  -3,
+    -36, -14, -15, -15, -14, -14, -14, -14,
+    -62, -40, -40, -30, -30, -30, -30, -30,
+    -90, -64, -64, -64, -64, -64, -64, -64,
+]
+
+# Pre-flipped tables for black
+def flip(table):
+    return table[::-1]
+
+PST = {
+    chess.PAWN: (PAWN_PST, flip(PAWN_PST)),
+    chess.KNIGHT: (KNIGHT_PST, flip(KNIGHT_PST)),
+    chess.BISHOP: (BISHOP_PST, flip(BISHOP_PST)),
+    chess.ROOK: (ROOK_PST, flip(ROOK_PST)),
+    chess.QUEEN: (QUEEN_PST, flip(QUEEN_PST)),
+    chess.KING: (KING_PST_OPEN, flip(KING_PST_OPEN)),
+}
+
+# Endgame king PST
+KING_PST_END_FLIP = flip(KING_PST_END)
+PST_END_KING = (KING_PST_END, KING_PST_END_FLIP)
+
+# Phase weights
+PHASE_WEIGHTS = {
+    chess.KNIGHT: 812,
+    chess.BISHOP: 836,
+    chess.ROOK: 1276,
+    chess.QUEEN: 2520,
+}
+
+# Pawn structure masks
+FILE_MASKS = [chess.BB_FILE_A << i for i in range(8)]
+RANK_MASKS = [chess.BB_RANK_1 << (8*i) for i in range(8)]
+
+# King safety zone masks (pre-computed)
+KING_ZONE_MASKS = [0] * 64
+for sq in range(64):
+    mask = 0
+    f, r = sq % 8, sq // 8
+    for df in (-1, 0, 1):
+        for dr in (-1, 0, 1):
+            if df == 0 and dr == 0:
+                continue
+            nf, nr = f + df, r + dr
+            if 0 <= nf < 8 and 0 <= nr < 8:
+                mask |= 1 << (nr * 8 + nf)
+    KING_ZONE_MASKS[sq] = mask
+
+# Pawn attack masks for passed pawn detection
+WHITE_PAWN_ATTACKS = [0] * 64
+BLACK_PAWN_ATTACKS = [0] * 64
+for sq in range(64):
+    f, r = sq % 8, sq // 8
+    if f > 0 and r < 7:
+        WHITE_PAWN_ATTACKS[sq] |= 1 << ((r+1)*8 + f-1)
+    if f < 7 and r < 7:
+        WHITE_PAWN_ATTACKS[sq] |= 1 << ((r+1)*8 + f+1)
+    if f > 0 and r > 0:
+        BLACK_PAWN_ATTACKS[sq] |= 1 << ((r-1)*8 + f-1)
+    if f < 7 and r > 0:
+        BLACK_PAWN_ATTACKS[sq] |= 1 << ((r-1)*8 + f+1)
+
+
+def evaluate(board: chess.Board) -> int:
+    """Fast evaluation function - returns score from White's perspective"""
+    # Terminal checks
+    if board.is_checkmate():
+        return -MATE_SCORE if board.turn == chess.WHITE else MATE_SCORE
+    if board.is_stalemate() or board.is_insufficient_material():
+        return 0
+    
+    # Get piece maps once
+    pieces = board.piece_map()
+    
+    # Material and PST score
+    score = 0
+    phase_material = 0
+    
+    white_pawns = 0
+    black_pawns = 0
+    white_pawn_squares = []
+    black_pawn_squares = []
+    
+    for sq, piece in pieces.items():
+        val = PIECE_VALUES[piece.piece_type]
+        pst_open, pst_end = PST[piece.piece_type]
+        
+        if piece.color == chess.WHITE:
+            score += val
+            score += pst_open[sq]
+            if piece.piece_type in PHASE_WEIGHTS:
+                phase_material += PHASE_WEIGHTS[piece.piece_type]
+            if piece.piece_type == chess.PAWN:
+                white_pawns += 1
+                white_pawn_squares.append(sq)
+        else:
+            score -= val
+            score -= pst_open[sq]
+            if piece.piece_type in PHASE_WEIGHTS:
+                phase_material += PHASE_WEIGHTS[piece.piece_type]
+            if piece.piece_type == chess.PAWN:
+                black_pawns += 1
+                black_pawn_squares.append(sq)
+    
+    # King PST (use endgame in late game)
+    for color, king_sq in [(chess.WHITE, board.king(chess.WHITE)), (chess.BLACK, board.king(chess.BLACK))]:
+        if king_sq is not None:
+            pst = KING_PST_END if phase_material < 4000 else KING_PST_OPEN
+            if color == chess.WHITE:
+                score += pst[king_sq]
+            else:
+                score -= pst[king_sq]
+    
+    # Phase (0-256)
+    phase = min(256, phase_material * 256 // 12448)  # 12448 = total phase weight
+    
+    # Pawn structure evaluation (simplified)
+    # Doubled pawns
+    white_pawn_files = 0
+    black_pawn_files = 0
+    for sq in white_pawn_squares:
+        white_pawn_files |= 1 << (sq % 8)
+    for sq in black_pawn_squares:
+        black_pawn_files |= 1 << (sq % 8)
+    
+    # Count bits in each file for doubled pawns
+    for f in range(8):
+        file_mask = 1 << f
+        white_count = bin(white_pawn_files & file_mask).count('1') if white_pawn_files & file_mask else 0
+        # Actually we need per-file count
+        wp = sum(1 for sq in white_pawn_squares if sq % 8 == f)
+        bp = sum(1 for sq in black_pawn_squares if sq % 8 == f)
+        if wp > 1:
+            score -= 20 * (wp - 1)
+        if bp > 1:
+            score += 20 * (bp - 1)
+        # Isolated pawns
+        if wp == 1:
+            left = sum(1 for sq in white_pawn_squares if sq % 8 == f-1) if f > 0 else 0
+            right = sum(1 for sq in white_pawn_squares if sq % 8 == f+1) if f < 7 else 0
+            if left == 0 and right == 0:
+                score -= 20
+        if bp == 1:
+            left = sum(1 for sq in black_pawn_squares if sq % 8 == f-1) if f > 0 else 0
+            right = sum(1 for sq in black_pawn_squares if sq % 8 == f+1) if f < 7 else 0
+            if left == 0 and right == 0:
+                score += 20
+    
+    # Passed pawns (simplified)
+    white_pawn_bb = 0
+    for sq in white_pawn_squares:
+        white_pawn_bb |= 1 << sq
+    black_pawn_bb = 0
+    for sq in black_pawn_squares:
+        black_pawn_bb |= 1 << sq
+    
+    for sq in white_pawn_squares:
+        f = sq % 8
+        # Check if passed - no enemy pawns ahead on same or adjacent files
+        ahead_mask = 0
+        for r in range(sq // 8 + 1, 8):
+            for df in (-1, 0, 1):
+                nf = f + df
+                if 0 <= nf < 8:
+                    ahead_mask |= 1 << (r * 8 + nf)
+        if not (black_pawn_bb & ahead_mask):
+            bonus = [0, 10, 20, 40, 80, 150, 300, 0][sq // 8]
+            score += bonus
+    
+    for sq in black_pawn_squares:
+        f = sq % 8
+        ahead_mask = 0
+        for r in range(sq // 8 - 1, -1, -1):
+            for df in (-1, 0, 1):
+                nf = f + df
+                if 0 <= nf < 8:
+                    ahead_mask |= 1 << (r * 8 + nf)
+        if not (white_pawn_bb & ahead_mask):
+            bonus = [0, 10, 20, 40, 80, 150, 300, 0][7 - sq // 8]
+            score -= bonus
+    
+    # Bishop pair bonus
+    white_bishops = sum(1 for sq, p in pieces.items() if p == chess.Piece(chess.BISHOP, chess.WHITE))
+    black_bishops = sum(1 for sq, p in pieces.items() if p == chess.Piece(chess.BISHOP, chess.BLACK))
+    if white_bishops >= 2:
+        score += 50
+    if black_bishops >= 2:
+        score -= 50
+    
+    # Rook on open/semi-open files (simplified)
+    white_rooks = [sq for sq, p in pieces.items() if p == chess.Piece(chess.ROOK, chess.WHITE)]
+    black_rooks = [sq for sq, p in pieces.items() if p == chess.Piece(chess.ROOK, chess.BLACK)]
+    
+    for sq in white_rooks:
+        f = sq % 8
+        wp = sum(1 for sq2 in white_pawn_squares if sq2 % 8 == f)
+        bp = sum(1 for sq2 in black_pawn_squares if sq2 % 8 == f)
+        if wp == 0 and bp == 0:
+            score += 50
+        elif wp == 0:
+            score += 25
+    
+    for sq in black_rooks:
+        f = sq % 8
+        wp = sum(1 for sq2 in white_pawn_squares if sq2 % 8 == f)
+        bp = sum(1 for sq2 in black_pawn_squares if sq2 % 8 == f)
+        if wp == 0 and bp == 0:
+            score -= 50
+        elif bp == 0:
+            score -= 25
+    
+    # King safety (simplified - only in opening/middlegame)
+    if phase > 128:
+        for color, king_sq, sign in [(chess.WHITE, board.king(chess.WHITE), 1), (chess.BLACK, board.king(chess.BLACK), -1)]:
+            if king_sq:
+                safety = 0
+                f, r = king_sq % 8, king_sq // 8
+                # Pawn shield
+                for df in (-1, 0, 1):
+                    nf = f + df
+                    if 0 <= nf < 8:
+                        for dr in (1, 2) if color == chess.WHITE else (-1, -2):
+                            nr = r + dr
+                            if 0 <= nr < 8:
+                                sq = nr * 8 + nf
+                                if sq in pieces and pieces[sq] == chess.Piece(chess.PAWN, color):
+                                    safety += 10
+                # Enemy attacks near king
+                zone_mask = KING_ZONE_MASKS[king_sq]
+                opp_color = not color
+                attackers = board.attackers_mask(opp_color, king_sq) | board.attackers_mask(opp_color, king_sq)
+                if attackers & zone_mask:
+                    safety -= 15 * bin(attackers & zone_mask).count('1')
+                score += safety * sign
+    
+    # Mobility (very simplified - just piece count bonus)
+    white_minors = sum(1 for p in pieces.values() if p.color == chess.WHITE and p.piece_type in (chess.KNIGHT, chess.BISHOP))
+    black_minors = sum(1 for p in pieces.values() if p.color == chess.BLACK and p.piece_type in (chess.KNIGHT, chess.BISHOP))
+    score += (white_minors - black_minors) * 10
+    
+    # Tempo
+    if board.turn == chess.BLACK:
+        score = -score
+    
+    return score
+
+
+EVALUATOR = None  # Not used anymore, using evaluate() function directly
 
 # =============================================================================
 # SEARCH
@@ -844,13 +829,13 @@ def time_check() -> bool:
 def quiescence(board: chess.Board, alpha: int, beta: int, ply: int) -> int:
     SEARCH.qnodes += 1
     if ply >= MAX_PLY:
-        return EVALUATOR.evaluate(board)
+        return evaluate(board)
     
     if SEARCH.qnodes & 1023 == 0:
         if time_check():
             return 0
     
-    stand_pat = EVALUATOR.evaluate(board)
+    stand_pat = evaluate(board)
     
     if stand_pat >= beta:
         return beta
@@ -878,13 +863,18 @@ def quiescence(board: chess.Board, alpha: int, beta: int, ply: int) -> int:
     
     return alpha
 
+
 def search(board: chess.Board, depth: int, alpha: int, beta: int, ply: int, 
            null_allowed: bool = True, pv_node: bool = False, prev_move: int = 0) -> int:
     SEARCH.nodes += 1
     SEARCH.seldepth = max(SEARCH.seldepth, ply)
     
     if ply >= MAX_PLY:
-        return EVALUATOR.evaluate(board)
+        return evaluate(board)
+    
+    # Depth <= 0: go to quiescence search
+    if depth <= 0:
+        return quiescence(board, alpha, beta, ply)
     
     if SEARCH.nodes & 2047 == 0:
         if time_check():
@@ -937,11 +927,12 @@ def search(board: chess.Board, depth: int, alpha: int, beta: int, ply: int,
     
     # Futility pruning
     futility_base = 100 * depth
-    static_eval = EVALUATOR.evaluate(board) if not pv_node else 0
+    static_eval = evaluate(board) if not pv_node else 0
     
     best_score = -INF
     best_move = None
     legal_count = 0
+    best_pv = []
     
     for i, move in enumerate(moves):
         # Late Move Reductions
@@ -960,24 +951,28 @@ def search(board: chess.Board, depth: int, alpha: int, beta: int, ply: int,
         if legal_count == 1:
             # Principal Variation Search - full depth search for first move
             score = -search(board, depth - 1, -beta, -alpha, ply + 1, True, True, move.to_square)
+            child_pv = SEARCH.pv[:]
         else:
             # PVS - null window search
             score = -search(board, new_depth, -alpha - 1, -alpha, ply + 1, True, False, move.to_square)
+            child_pv = []
             
             if score > alpha and score < beta:
                 # Re-search with full window
                 score = -search(board, depth - 1, -beta, -alpha, ply + 1, True, True, move.to_square)
+                child_pv = SEARCH.pv[:]
         
         board.pop()
         
         if score > best_score:
             best_score = score
             best_move = move
+            best_pv = [move] + child_pv
         
         if score > alpha:
             alpha = score
             if pv_node:
-                SEARCH.pv = [move] + SEARCH.pv
+                SEARCH.pv = best_pv
         
         if alpha >= beta:
             # Beta cutoff
@@ -1005,6 +1000,9 @@ def search(board: chess.Board, depth: int, alpha: int, beta: int, ply: int,
                             HISTORY[pt][sq] //= 2
             
             break
+    
+    if pv_node:
+        SEARCH.pv = best_pv
     
     # Store in TT
     flag = TTFlag.EXACT
@@ -1159,7 +1157,7 @@ class UCIEngine:
             
             # Get evaluation from white perspective
             self.board.push(best_move)
-            eval_score = EVALUATOR.evaluate(self.board)
+            eval_score = evaluate(self.board)
             self.board.pop()
             
             if self.board.turn == chess.BLACK:
@@ -1287,7 +1285,7 @@ def interactive_mode():
             nps = SEARCH.nodes / (elapsed / 1000) if elapsed > 0 else 0
             
             engine.board.push(best_move)
-            eval_score = EVALUATOR.evaluate(engine.board)
+            eval_score = evaluate(engine.board)
             engine.board.pop()
             
             print(f"Engine plays: {best_move.uci()}")
@@ -1325,7 +1323,7 @@ def interactive_mode():
                 print(f"FEN: {engine.board.fen()}")
                 continue
             elif move_str in ['eval']:
-                eval_score = EVALUATOR.evaluate(engine.board)
+                eval_score = evaluate(engine.board)
                 print(f"Evaluation: {eval_score/100:.2f} pawns")
                 continue
             
@@ -1349,7 +1347,7 @@ def interactive_mode():
                 nps = SEARCH.nodes / (elapsed / 1000) if elapsed > 0 else 0
                 
                 engine.board.push(best_move)
-                eval_score = EVALUATOR.evaluate(engine.board)
+                eval_score = evaluate(engine.board)
                 engine.board.pop()
                 
                 print(f"Engine plays: {best_move.uci()}")
